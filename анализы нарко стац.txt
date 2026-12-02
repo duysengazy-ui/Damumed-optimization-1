@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Damumed — анализы SANGUIS
 // @namespace    local.damumed.labs
-// @version      1.2.1
+// @version      1.3.6
 // @description  Пользовательские наборы анализов через штатные формы Damumed.
 // @match        https://doc-ast.dmed.kz/MedicalRecords*
 // @grant        none
@@ -211,7 +211,7 @@
       completed.add(key);uncertain.delete(key);
     }finally{jq(document).off('ajaxSuccess.localLabs',observed);document.documentElement.append(host);}
   }
-  async function execute(selected,confirm,start){
+  async function execute(selected,includeFluoro,confirm,start){
     if(busy||!confirm.checked)return;
     busy=true;start.disabled=true;launcher.disabled=true;
     const saved=[];
@@ -223,21 +223,314 @@
         if(uncertain.has(key))fail(pack.name+': ранее была попытка сохранения с неподтверждённым результатом. Проверьте назначения вручную.');
         const state=await prepare(pack);await save(state,key);saved.push(pack.name);
       }
-      report('Сохранены наборы:\n'+saved.join('\n'));
-    }catch(error){report(error.message+'\n'+(saved.length?'Уже сохранены:\n'+saved.join('\n'):'Ни одного сохранения скриптом не подтверждено.')+'\nТекущую форму проверьте вручную. Следующие наборы не запускались.');}
+      if (includeFluoro) {
+        const booking = await prepareFluoro();
+        report((saved.length ? 'Анализы сохранены: ' + saved.join(', ') + '.\n' : '') +
+          'Флюорография: первичный приём ' + booking + '. Проверьте и сохраните форму КДУ.');
+      } else {
+        report('Сохранены наборы:\n'+saved.join('\n'));
+      }
+    }catch(error){report(error.message+'\n'+(saved.length?'Уже сохранены:\n'+saved.join('\n'):'Ни одного сохранения скриптом не подтверждено.')+'\nПроверьте текущую форму Damumed.');}
     finally{busy=false;confirm.checked=false;start.disabled=true;launcher.disabled=false;}
   }
+  function visibleText(scope, selector, pattern) {
+    return [...scope.querySelectorAll(selector)].filter(element =>
+      visible(element) && enabled(element) && pattern.test(norm(element.textContent || element.value)));
+  }
+  async function openKdu() {
+    const assignment = /^(?:Назначить\s+)?КДУ\s*$/iu;
+    const actions = 'button, a, [role="menuitem"], input[type="button"]';
+    let scope = document;
+    const menuItems = () => visibleText(scope, actions, assignment);
+    if (!menuItems().length) {
+      const labSelector = '#btnCreateLabortoryAssignment_' + run.context.id;
+      let labAction = document.querySelector(labSelector);
+      if (!labAction) {
+        run.context.link.click();
+        labAction = await wait(() => document.querySelector(labSelector), 'Загрузка назначений');
+      }
+      const group = labAction.closest('.btn-group');
+      if (group && visibleText(group, actions, assignment).length) scope = group;
+      const toggle = group?.querySelector('button.dropdown-toggle, a.dropdown-toggle');
+      if (!menuItems().length && !visible(labAction)) {
+        if (!visible(toggle) || !enabled(toggle)) fail('Меню «Добавить» в назначениях недоступно.');
+        guard();
+        toggle.click();
+        if (visibleText(group, actions, assignment).length) scope = group;
+      }
+    }
+    const action = await wait(() => {
+      const matches = menuItems();
+      if (matches.length > 1) fail('Видно несколько действий «Назначить КДУ».');
+      return matches[0];
+    }, 'Действие «Назначить КДУ»');
+    action.click();
+    return wait(findKduForm, 'Форма назначения КДУ');
+  }
+  function findKduForm() {
+    const matches = [...document.querySelectorAll('.modal, .k-window-content')].filter(element => {
+      if (!visible(element) || element.querySelector('#grdAssignments')) return false;
+      const fields = visibleText(element, 'label, span, div, td, th', /^Плановая дата\s*:?$/iu);
+      return fields.length && visibleText(element, 'label, span, div, td, th', /^Услуга\s*:?$/iu).length;
+    });
+    return matches.find(element =>
+      matches.every(other => other === element || other.contains(element)));
+  }
+  function kduField(form, caption) {
+    const labels = visibleText(form, 'label, span, div, td, th', caption);
+    const combos = new Set();
+    const getCombo = field => {
+      const combo = field && window.jQuery?.(field).data('kendoComboBox');
+      return combo?.input?.[0] && visible(combo.input[0]) ? combo : null;
+    };
+    for (const label of labels) {
+      const linked = label.control && form.contains(label.control) && getCombo(label.control);
+      if (linked) {
+        combos.add(linked);
+        continue;
+      }
+      for (let row = label.parentElement; row && row !== form; row = row.parentElement) {
+        const fields = [...row.querySelectorAll('input, select')];
+        if (fields.filter(visible).length > 4) break;
+        const candidates = fields.map(getCombo).filter(Boolean);
+        if (!candidates.length) continue;
+        if (candidates.length === 1) combos.add(candidates[0]);
+        break;
+      }
+    }
+    if (combos.size === 1) return [...combos][0];
+    if (combos.size > 1) return null;
+    const available = [...form.querySelectorAll('input, select')].map(getCombo).filter(Boolean);
+    for (const label of labels) {
+      const box = label.getBoundingClientRect();
+      const aligned = available.map(combo => ({combo, box:combo.input[0].getBoundingClientRect()}))
+        .filter(candidate => candidate.box.left >= box.right - 4 &&
+          Math.abs(candidate.box.top + candidate.box.height / 2 - box.top - box.height / 2) < 14)
+        .sort((a,b) => a.box.left - b.box.left);
+      if (aligned.length) combos.add(aligned[0].combo);
+    }
+    return combos.size === 1 ? [...combos][0] : null;
+  }
+
+  async function prepareFluoro() {
+    report('Открываю назначение КДУ…');
+    if (findKduForm()) fail('Форма КДУ уже открыта. Закройте её перед новым запуском.');
+    const form = await openKdu();
+    const ensureForm = () => {
+      guard();
+      if (!visible(form)) fail('Форма КДУ закрылась.');
+    };
+    ensureForm();
+    report('КДУ открыто. Ищу поле «Услуга»…');
+    const service = await wait(() => {
+      ensureForm();
+      return kduField(form, /^Услуга\s*:?$/iu);
+    }, 'Поле «Услуга» в форме КДУ');
+    const code = 'C03.001.005';
+    const name = 'Диагностическая флюорография (1 проекция)';
+    const matches = row => {
+      if (!row) return false;
+      const text = norm(read(row,service.options.dataTextField));
+      const codes = [read(row,'PublicCode'), read(row,'Code'), read(row,'ServiceCode'),
+        text.match(/\b[A-Z]\d{2}\.\d{3}\.\d{3}\b/u)?.[0]].map(norm).filter(value => /^[A-Z]\d{2}\.\d{3}\.\d{3}$/u.test(value));
+      return codes.length ? codes.every(value => value === code) : text === name;
+    };
+    if (!matches(item(service))) {
+      let choices = [];
+      for (const [term, timeout] of [['флюоро', 2500], ['флюорография', 4000], [code, 4000]]) {
+        ensureForm();
+        report('Ищу услугу по запросу «' + term + '»…');
+        service.input.val(term);
+        service.search(term);
+        const deadline = Date.now() + timeout;
+        do {
+          ensureForm();
+          const rows = Array.from(service.dataSource.view());
+          choices = rows.map((row,index) => ({row,index})).filter(entry => matches(entry.row));
+          if (choices.length) break;
+          await new Promise(resolve => setTimeout(resolve, 100));
+        } while (Date.now() < deadline);
+        if (choices.length) break;
+      }
+      if (!choices.length) {
+        fail('Damumed не вернул услугу C03.001.005 по названию или коду. В открытой форме проверьте список «Услуга».');
+      }
+      if (choices.length !== 1) fail('Damumed показал несколько совпадений для ' + code + '. Выберите услугу вручную.');
+      ensureForm();
+      service.select(choices[0].index);
+      service.trigger('change');
+      service.close();
+    }
+    await wait(() => {
+      ensureForm();
+      return matches(item(service));
+    }, 'Выбор флюорографии');
+    await fillKduDiagnosisAndFinance(form, ensureForm);
+    report('Флюорография выбрана. Жду флажок «Записать на приём»…');
+    const checkbox = await wait(() => {
+      ensureForm();
+      const labels = visibleText(form, 'label', /^Записать на при[её]м$/iu);
+      const checks = [...new Set(labels.map(label => label.control ?? label.querySelector('input[type="checkbox"]'))
+        .filter(input => input?.type === 'checkbox' && form.contains(input)))];
+      return checks.length === 1 && enabled(checks[0]) ? checks[0] : null;
+    }, 'Флажок «Записать на приём»');
+    ensureForm();
+    if (!checkbox.checked) checkbox.click();
+    if (!checkbox.checked) fail('Damumed не включил запись на приём.');
+    return fillFluoroBooking(form, ensureForm);
+  }
+  async function pickKdu(combo, predicate, label, ensureForm, openList = true) {
+    const current = item(combo);
+    if (current && predicate(current)) return current;
+    if (openList) combo.open();
+    const matches = await wait(() => {
+      ensureForm();
+      const found = Array.from(combo.dataSource.view()).map((row, index) => ({row,index}))
+        .filter(entry => predicate(entry.row));
+      return found.length ? found : null;
+    }, label);
+    if (matches.length !== 1) fail(label + ': найдено несколько вариантов.');
+    ensureForm();
+    combo.select(matches[0].index);
+    combo.trigger('change');
+    combo.close();
+    return wait(() => {
+      ensureForm();
+      const selected = item(combo);
+      return selected && predicate(selected) ? selected : null;
+    }, label);
+  }
+  async function fillKduDiagnosisAndFinance(form, ensureForm) {
+    report('Выбираю диагноз из медкарты…');
+    const diagnosis = await wait(() => kduField(form, /^Диагноз\s*:?$/iu), 'Поле «Диагноз»');
+    const hasDiagnosis = row => !!norm(read(row,diagnosis.options.dataTextField));
+    await pickKdu(diagnosis, hasDiagnosis, 'Диагноз в медкарте', ensureForm);
+
+    report('Выбираю источник финансирования ГОБМП…');
+    const financeCaption = /^(?:Ист\.?\s*финанс\.?|Источник финансирования)\s*:?$/iu;
+    const finance = await wait(() => kduField(form, financeCaption), 'Источник финансирования');
+    const isGobmp = row => /^ГОБМП$/iu.test(norm(read(row,finance.options.dataTextField)));
+    const recalculate = await wait(() => {
+      ensureForm();
+      const field = (finance.wrapper?.[0] ?? finance.input[0]).getBoundingClientRect();
+      const buttons = [...form.querySelectorAll('button, a, input[type="button"]')].filter(button => {
+        if (!visible(button) || !enabled(button)) return false;
+        const box = button.getBoundingClientRect();
+        const nearby = box.left >= field.right - 6 && box.left - field.right < 100 &&
+          Math.abs(box.top + box.height / 2 - field.top - field.height / 2) < 14;
+        return nearby && (/определ|обнов|финанс|рассчит/iu.test(
+          [button.title, button.getAttribute('aria-label'), button.textContent].join(' ')) ||
+          button.matches('[id*="Finance" i], .btn-warning') ||
+          button.querySelector('[class*="refresh" i], [class*="reload" i], [class*="sync" i]'));
+      });
+      return buttons.length === 1 ? buttons[0] : null;
+    }, 'Оранжевая кнопка расчёта финансирования');
+    ensureForm();
+    recalculate.click();
+    await new Promise(resolve => setTimeout(resolve, 150));
+    await wait(() => {
+      ensureForm();
+      return !window.jQuery.active;
+    }, 'Определение источника финансирования');
+    await pickKdu(finance, isGobmp, 'Источник финансирования ГОБМП', ensureForm);
+    if (!hasDiagnosis(item(diagnosis))) fail('Damumed сбросил диагноз после выбора финансирования.');
+    report('Выбираю диагноз для отображения Z00.0…');
+    const displayCaption = /^Диагноз для отображения\s*:?$/iu;
+    const hasDisplayField = visibleText(form, 'label, span, div, td, th', displayCaption).length;
+    if (hasDisplayField) {
+      const display = await wait(() => kduField(form, displayCaption), 'Диагноз для отображения');
+      const isGeneralExam = row => {
+        if (!row) return false;
+        const text = norm(read(row,display.options.dataTextField));
+        const name = norm(read(row,'DisplayName')) || text.replace(/^Z00\.0\s*[-–—]?\s*/iu, '');
+        const code = norm(read(row,'Mkb10Code')) || text.match(/^Z00\.0\b/iu)?.[0];
+        return (!code || code.toUpperCase() === 'Z00.0') && /^Общий медицинский осмотр$/iu.test(name);
+      };
+      if (!isGeneralExam(item(display))) {
+        const query = 'Общий медицинский осмотр';
+        display.input.val(query);
+        display.search(query);
+        await pickKdu(display, isGeneralExam, 'Z00.0 — Общий медицинский осмотр', ensureForm, false);
+      }
+    }
+  }
+  async function fillFluoroBooking(form, ensureForm) {
+    const labelText = (combo, row) => norm(read(row,combo.options.dataTextField));
+    report('Выбираю график и первичный приём…');
+    const schedule = await wait(() => kduField(form, /^График\s*:?$/iu), 'Поле «График»');
+    await pickKdu(schedule, row => !!labelText(schedule,row), 'Единственный график', ensureForm);
+    const type = await wait(() => kduField(form, /^Вид при[её]ма\s*:?$/iu), 'Поле «Вид приёма»');
+    await pickKdu(type, row => /^Первичный при[её]м$/iu.test(labelText(type,row)), 'Первичный приём', ensureForm);
+    const dateLabel = /^Дата и время\s*:?$/iu;
+    const time = await wait(() => kduField(form, dateLabel), 'Поле времени начала приёма');
+    const date = await wait(() => {
+      ensureForm();
+      for (let row = time.input[0].parentElement; row && row !== form; row = row.parentElement) {
+        const dates = [...row.querySelectorAll('input')].map(input => window.jQuery(input).data('kendoDatePicker'))
+          .filter(picker => picker && visible(picker.element[0]));
+        if (dates.length) return dates.length === 1 ? dates[0] : null;
+      }
+      return null;
+    }, 'Дата приёма');
+    report('Ищу ближайшее свободное время на дате, открытой в Damumed…');
+    time.open();
+    const slot = await wait(() => {
+      ensureForm();
+      if (window.jQuery.active) return null;
+      const day = date.value();
+      if (!(day instanceof Date) || Number.isNaN(day.getTime())) return null;
+      const now = Date.now();
+      const slots = Array.from(time.dataSource.view()).flatMap((row,index) => {
+        const clock = labelText(time,row).match(/^(\d{1,2}):(\d{2})(?::\d{2})?$/u);
+        if (!clock || +clock[1] > 23 || +clock[2] > 59 ||
+            read(row,'IsAvailable') === false || read(row,'IsBusy') === true ||
+            read(row,'Disabled') === true) return [];
+        const start = new Date(day.getFullYear(),day.getMonth(),day.getDate(),+clock[1],+clock[2]);
+        return start.getTime() >= now ? [{index,start,text:clock[0]}] : [];
+      });
+      return slots.sort((a,b) => a.start - b.start)[0];
+    }, 'Свободное время на выбранную дату');
+    ensureForm();
+    time.select(slot.index);
+    time.trigger('change');
+    time.close();
+    await wait(() => {
+      ensureForm();
+      const selected = item(time);
+      return selected && labelText(time,selected) === slot.text;
+    }, 'Выбор времени');
+    return new Intl.DateTimeFormat('ru-RU', {dateStyle:'short',timeStyle:'short'}).format(slot.start);
+  }
+
   function openPanel(){
     if(panel){if(!busy){panel.remove();panel=null;document.documentElement.append(host);}return;}
     panel=document.createElement('section');panel.className='labs-panel';host.append(panel);
     const title=document.createElement('b');title.textContent='Анализы — SANGUIS';panel.append(title);
     const options=packs.map(pack=>{const label=document.createElement('label'),c=document.createElement('input');c.type='checkbox';c.checked=pack!==hepatitisPack;label.append(c,' '+(pack.label??pack.name)+' ('+pack.codes.length+' услуг)');panel.append(label);return {c,pack};});
+    const fluoroLabel = document.createElement('label');
+    const fluoroOption = document.createElement('input');
+    fluoroOption.type = 'checkbox';
+    fluoroOption.checked = true;
+    fluoroLabel.append(fluoroOption, ' Флюорография');
+    panel.append(fluoroLabel);
     const info=document.createElement('p');info.textContent='Пользовательские шаблоны ТОО Sanguis. Для плановой госпитализации отметьте «Гепатиты B и C» (источник «ПЛАТНЫЕ УСЛУГИ»). Для остальных наборов действует комплексный тариф. Диагноз из медзаписи; Z00.0 для отображения, когда поле доступно. Каждый набор сохраняется отдельно.';panel.append(info);
-    const label=document.createElement('label'),confirm=document.createElement('input');confirm.type='checkbox';label.append(confirm,' Пациент и выбранные анализы проверены, разрешаю их создание и сохранение');panel.append(label);
+    const label=document.createElement('label'),confirm=document.createElement('input');confirm.type='checkbox';label.append(confirm,' Пациент и выбранные услуги проверены, разрешаю создание назначений');panel.append(label);
     status=document.createElement('p');status.setAttribute('role','status');panel.append(status);
-    const start=button('Создать выбранные анализы',()=>{options.forEach(x=>x.c.disabled=true);execute(options.filter(x=>x.c.checked).map(x=>x.pack),confirm,start).finally(()=>options.forEach(x=>x.c.disabled=false));},panel);start.disabled=true;
-    confirm.onchange=()=>start.disabled=busy||!confirm.checked||!options.some(x=>x.c.checked);
-    options.forEach(x=>x.c.onchange=()=>{confirm.checked=false;start.disabled=true;});
+    const choices = [...options.map(option => option.c), fluoroOption];
+    const start = button('Создать выбранные назначения', async () => {
+      choices.forEach(choice => choice.disabled = true);
+      try {
+        await execute(options.filter(option => option.c.checked).map(option => option.pack), fluoroOption.checked, confirm, start);
+      } finally {
+        choices.forEach(choice => choice.disabled = false);
+      }
+    }, panel);
+    start.disabled = true;
+    confirm.onchange = () => start.disabled = busy || !confirm.checked || !choices.some(choice => choice.checked);
+    choices.forEach(choice => choice.onchange = () => {
+      confirm.checked = false;
+      start.disabled = true;
+    });
     button('Остановить',()=>{if(run)run.cancelled=true;report('Остановка запрошена. Уже отправленный запрос сохранения отменить нельзя; проверьте назначения.');},panel);
     button('Закрыть',()=>{if(busy){report('Сначала дождитесь завершения или нажмите «Остановить».');return;}panel.remove();panel=null;document.documentElement.append(host);},panel);
   }
