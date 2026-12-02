@@ -1,0 +1,305 @@
+// ==UserScript==
+// @name         ДМед — быстрый переход в ЦМК
+// @namespace    local.dmed.cmk
+// @version      0.5.6
+// @match        https://doc-ast.dmed.kz/*
+// @match        https://ast.dmed.kz/*
+// @match        https://passport.dmed.kz/*
+// @match        https://sign.dmed.kz/view/*
+// @run-at       document-idle
+// @grant        none
+// ==/UserScript==
+
+(() => {
+  const legacyCard = location.hostname === 'doc-ast.dmed.kz' && /^\/HealthPassport(?:\/|$)/i.test(location.pathname);
+  if (window.top !== window.self && !legacyCard) return;
+  const actionSelector = 'a, button, label, input[type="button"], [role="button"], [role="tab"], [role="radio"], [role="menuitem"]';
+  const normalize = text => text.trim().replace(/\s+/g, ' ').toLowerCase();
+  const find = (labels, root = document) => {
+    const names = labels.map(normalize);
+    const matches = [...root.querySelectorAll(actionSelector)].filter(element => {
+      if (!element.getClientRects().length || element.matches(':disabled,[aria-disabled="true"]')) return false;
+      return [element.innerText, element.value, element.getAttribute('aria-label')]
+        .some(text => typeof text === 'string' && names.includes(normalize(text)));
+    });
+    return matches.length === 1 ? matches[0] : null;
+  };
+
+  const cardNames = ['Цифровая медицинская карта'];
+  const planNames = ['Жоспарлы медициналық көмек'];
+  const accessNames = ['Толық қол жеткізу'];
+  const visitNames = ['Посещения', 'Посещения...', 'Посещения…'];
+  const dischargeNames = ['Выписки'];
+  const requestNames = ['Сұрату'];
+  const consentNames = ['Келісім қолмен алынды'];
+  const findToolbar = () => [...document.querySelectorAll('button,a,[role="button"]')]
+    .find(element => {
+      const text = normalize(element.innerText || element.getAttribute('aria-label') || '');
+      const bounds = element.getBoundingClientRect();
+      return /(?:^|\s)мсэ?\s*031(?:\s*\/\s*[уy])?$/.test(text) &&
+        bounds.width > 0 && bounds.height > 0 && bounds.top >= 0 && bounds.top < 180 &&
+        getComputedStyle(element).visibility === 'visible';
+    });
+  const isPassport = location.hostname === 'passport.dmed.kz';
+  const isSigningPage = location.hostname === 'sign.dmed.kz';
+  if (isSigningPage) {
+    if (location.pathname.startsWith('/view/')) {
+      document.addEventListener('click', event => {
+        if (!event.isTrusted) return;
+        const method = event.composedPath().find(el =>
+          el.matches?.('button,a,[role="button"],input[type="button"]') &&
+          normalize(el.innerText || el.value || el.textContent || '') === 'подписать через ncalayer');
+        if (method) document.dispatchEvent(new Event('dmed-cmk-prepare-key-path'));
+      }, true);
+    }
+    return;
+  }
+  const visitsOnPassport = ['Посещения', 'Келулер', 'Қабылдаулар', 'Визиты'];
+  const sessionKey = 'dmed-cmk-open-visits';
+  const findVersion = () => {
+    if (!isPassport) return null;
+    const candidates = [...document.querySelectorAll(actionSelector)].filter(element => {
+      if (!element.getClientRects().length || element.matches(':disabled,[aria-disabled="true"]')) return false;
+      if (!['өту', 'перейти'].includes(normalize(element.innerText || ''))) return false;
+      for (let container = element.parentElement; container && container !== document.body; container = container.parentElement) {
+        const text = normalize(container.innerText || '');
+        if (/3\.0\s*нұсқасы/.test(text)) return false;
+        if (/1\.0\s*нұсқасы/.test(text)) return true;
+      }
+      return false;
+    });
+    return candidates.length === 1 ? candidates[0] : null;
+  };
+  const isRecord = location.hostname === 'doc-ast.dmed.kz' &&
+    /^\/MedicalRecords\/?$/i.test(location.pathname);
+  const host = document.createElement('span');
+  const ui = host.attachShadow({mode: 'closed'});
+  const style = document.createElement('style');
+  style.textContent = `
+    :host { display:inline-block; margin-inline-start:8px; vertical-align:middle; }
+    button { background:#f6f6f6; color:#333; border:1px solid #aaa; border-radius:3px;
+      padding:2px 6px; font:12px/16px Arial,sans-serif; cursor:pointer; white-space:nowrap; }
+    button + button { margin-inline-start:4px; }
+    button:hover { background:#e8e8e8; }
+    button:disabled { opacity:.6; cursor:wait; }
+  `;
+  const primary = document.createElement('button');
+  const discharge = document.createElement('button');
+  discharge.textContent = 'Выписки';
+  for (const button of [primary, discharge]) button.type = 'button';
+  ui.append(style, primary, discharge);
+  const findPrivacyNotice = () => {
+    const notices = [...document.querySelectorAll('dialog[open],[role="alertdialog"],[role="dialog"],.modal')]
+      .filter(element => {
+        if (!element.getClientRects().length) return false;
+        const text = normalize(element.innerText || '');
+        return (text.includes('врачебной тайной') && /не подлеж(ит|ат) распространению/.test(text)) ||
+          (text.includes('дәрігерлік құпия') && /таратуға жатпай|таратылуға жатпай/.test(text));
+      });
+    const buttons = new Set(notices.map(notice => find(['OK', 'ОК'], notice)).filter(Boolean));
+    return buttons.size === 1 ? [...buttons][0] : null;
+  };
+  let dismissedNotice = null;
+  let planPrepared = false;
+  let accessPrepared = false;
+  let requestAttempted = false;
+  let versionAttempted = false;
+  let visitsAttempted = false;
+  const handledLegacy = new WeakSet();
+  function legacyControl(names, message) {
+    const selector = actionSelector + ', input[type="submit"], [onclick], span, td, div';
+    const labels = names.map(normalize);
+    const matches = [...document.querySelectorAll(selector)].filter(el => {
+      if (!el.getClientRects().length || el.matches(':disabled,[aria-disabled="true"]')) return false;
+      if (!labels.includes(normalize(el.value || el.textContent || ''))) return false;
+      if (!message) return true;
+      for (let parent = el.parentElement; parent && parent !== document.body; parent = parent.parentElement) {
+        const text = normalize(parent.innerText || '');
+        if (text.length > 650) break;
+        if (message.test(text)) return true;
+      }
+      return false;
+    });
+    const leaves = matches.filter(el => !matches.some(other => el !== other && el.contains(other)));
+    return leaves.length === 1 ? leaves[0] : null;
+  }
+  function advanceLegacy() {
+    if (document.hidden) return;
+    const notice = legacyControl(['OK', 'ОК'], /данные пациента являются врачебной тайной и не подлежат распространению/) ||
+      legacyControl(['Все равно продолжить', 'Всё равно продолжить'], /воспользуйтесь версией 3\.0 цмк/);
+    if (notice) {
+      if (!handledLegacy.has(notice)) {
+        handledLegacy.add(notice);
+        visitsAttempted = false;
+        notice.click();
+      }
+      return;
+    }
+    const visits = !visitsAttempted && legacyControl(visitNames);
+    if (visits) {
+      visitsAttempted = true;
+      visits.click();
+    }
+  }
+  const openVersion = target => {
+    versionAttempted = true;
+    sessionStorage.setItem(sessionKey, String(Date.now()));
+    target.click();
+  };
+  const advancePassport = version => {
+    if (!isPassport || document.hidden) return;
+    const requested = Number(sessionStorage.getItem(sessionKey));
+    if (requested && Date.now() - requested < 300000) {
+      const notice = findPrivacyNotice();
+      if (notice && notice !== dismissedNotice) {
+        dismissedNotice = notice;
+        notice.click();
+        return;
+      }
+    }
+    const visits = find(visitsOnPassport);
+    const cardMenu = visits?.getAttribute('role') === 'menuitem';
+    const justOpened = requested && Date.now() - requested < 300000;
+    if (!visitsAttempted && location.pathname !== '/visits' && !version && visits && (cardMenu || justOpened)) {
+      visitsAttempted = true;
+      sessionStorage.removeItem(sessionKey);
+      visits.click();
+      return;
+    }
+    if (version && !versionAttempted) {
+      openVersion(version);
+      return;
+    }
+    const plan = find(planNames);
+    if (plan && !planPrepared) {
+      planPrepared = true;
+      plan.click();
+    }
+    const access = find(accessNames);
+    if (planPrepared && access && !version && !accessPrepared) {
+      accessPrepared = true;
+      access.click();
+    }
+    if (!version && planPrepared && accessPrepared) prepareRequest();
+  };
+
+  const update = () => {
+    if (legacyCard) {
+      advanceLegacy();
+      return;
+    }
+    const version = findVersion();
+    advancePassport(version);
+    const visits = find(visitNames);
+    const discharges = find(dischargeNames);
+    const sections = Boolean(visits && discharges);
+    const card = isRecord && find(cardNames);
+    const toolbar = card && findToolbar();
+    const anchor = toolbar || version || (sections && visits) || card;
+    primary.textContent = version ? 'ЦМК 1.0' : sections ? 'Посещения' : 'ЦМК';
+    primary.title = version || sections ? primary.textContent : 'Быстрый переход в ЦМК · 0.5.6';
+    primary.hidden = !version && !sections && !card;
+    discharge.hidden = !sections;
+    if (toolbar) {
+      const bounds = toolbar.getBoundingClientRect();
+      const left = Math.round(bounds.left - 7);
+      const top = Math.round(bounds.top + bounds.height / 2);
+      if (left >= 52) {
+        const placement = `position:fixed;left:${left}px;top:${top}px;transform:translate(-100%,-50%);margin:0;z-index:2147483647;`;
+        if (host.dataset.placement !== placement) {
+          host.dataset.placement = placement;
+          host.style.cssText = placement;
+        }
+        if (host.parentElement !== document.body) document.body.append(host);
+        return;
+      }
+    }
+    if (host.dataset.placement) {
+      delete host.dataset.placement;
+      host.removeAttribute('style');
+    }
+    const inlineAnchor = toolbar ? card : anchor;
+    if (inlineAnchor) {
+      if (inlineAnchor.nextElementSibling !== host) inlineAnchor.after(host);
+    } else if (!primary.disabled) {
+      host.remove();
+    }
+  };
+
+  const waitFor = (names, timeout = 4500) => new Promise(resolve => {
+    const until = performance.now() + timeout;
+    function check() {
+      const target = find(names);
+      if (target || performance.now() >= until) resolve(target);
+      else setTimeout(check, 100);
+    }
+    check();
+  });
+
+  primary.addEventListener('click', async () => {
+    const version = findVersion();
+    if (version) {
+      openVersion(version);
+      return;
+    }
+    const visits = find(visitNames);
+    if (visits && find(dischargeNames)) {
+      visits.click();
+      return;
+    }
+
+    primary.disabled = true;
+    try {
+      let plan = find(planNames);
+      let access = find(accessNames);
+      if (!plan && !(access && find(requestNames))) {
+        const card = isRecord && find(cardNames);
+        if (!card) {
+          return;
+        }
+        card.click();
+        plan = await waitFor(planNames);
+        if (!plan && !(find(accessNames) && find(requestNames))) {
+          return;
+        }
+      }
+      if (plan) {
+        plan.click();
+        access = await waitFor(accessNames);
+      }
+      if (!access) {
+        return;
+      }
+      access.click();
+    } finally {
+      primary.disabled = false;
+      update();
+    }
+  });
+
+  async function prepareRequest() {
+    if (requestAttempted || !new URLSearchParams(location.search).has('query')) return;
+    const consent = find(consentNames);
+    if (!consent || find(requestNames)) return;
+
+    requestAttempted = true;
+    consent.click();
+    const submit = await waitFor(requestNames, 8000);
+    if (submit?.isConnected) submit.click();
+  }
+  discharge.addEventListener('click', () => {
+    const target = find(dischargeNames);
+    if (target && find(visitNames)) target.click();
+  });
+
+  update();
+  document.addEventListener('visibilitychange', update);
+  window.addEventListener('resize', update);
+  window.addEventListener('scroll', update, {passive:true, capture:true});
+  let refresh;
+  new MutationObserver(() => {
+    clearTimeout(refresh);
+    refresh = setTimeout(update, 150);
+  }).observe(document.body, {childList:true, subtree:true, characterData:true, attributes:true,
+    attributeFilter:['class','style','hidden','disabled','aria-disabled']});
+})();
